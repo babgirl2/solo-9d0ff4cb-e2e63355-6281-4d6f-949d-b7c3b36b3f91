@@ -2,8 +2,15 @@
 
 接收“部署完成通知”，按 (env, release_no) 幂等入库，并提供回执查询。
 - 相同 (env, release_no) 且内容一致的重试：返回既有回执，不新增记录；
-- 相同 (env, release_no) 但内容不同：409 冲突；
-- 故障注入（仅演示）：simulate=lose_response（入库后丢响应）/ slow（入库后慢响应）。
+- 相同 (env, release_no) 但内容不同（含前置环境不同）：409 冲突；
+- 前置环境门控：result=success 且声明了前置环境时，仅当前置环境同发布号的
+  成功回执已入账才放行；前置未入账 → 412 阻断（补齐前置后可重试）；
+  前置已入账但结果为失败/回滚 → 412 阻断（不能放行）。
+  失败/回滚通知与无前置的旧式通知不参与门控，照常入账；
+- 门控判定与入账在同一写事务（BEGIN IMMEDIATE）内完成：并发下以接收端
+  已提交顺序为准，不会产生“前置后入账、本环境先入账”的越序成功回执；
+- 故障注入（仅演示）：simulate=lose_response（入库后丢响应）/ slow（慢回执）/
+  block_delay（阻断答复延迟 1.5s 返回，演示“迟到的阻断答复”场景）。
 """
 from __future__ import annotations
 
@@ -21,16 +28,22 @@ from pydantic import BaseModel
 
 DB_PATH = os.environ.get("DB_PATH", "/data/receiver.db")
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
-VALID_SIMULATE = {"lose_response", "slow"}
+VALID_SIMULATE = {"lose_response", "slow", "block_delay"}
+BLOCK_DELAY_SECONDS = 1.5  # 小于发送端默认 3s 超时，保证迟到的阻断答复仍能被收到
 
 
 def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def content_hash(env: str, release_no: str, result: str) -> str:
+def content_hash(env: str, release_no: str, result: str, predecessor_env: str | None) -> str:
     canonical = json.dumps(
-        {"env": env, "release_no": release_no, "result": result},
+        {
+            "env": env,
+            "release_no": release_no,
+            "result": result,
+            "predecessor_env": predecessor_env,
+        },
         ensure_ascii=False,
         sort_keys=True,
     )
@@ -56,12 +69,25 @@ def init_db() -> None:
                 env TEXT NOT NULL,
                 release_no TEXT NOT NULL,
                 result TEXT NOT NULL,
+                predecessor_env TEXT,
                 content_hash TEXT NOT NULL,
                 received_at TEXT NOT NULL,
                 UNIQUE(env, release_no)
             )
             """
         )
+        # 旧库迁移：补前置环境列
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(receipts)")}
+        if "predecessor_env" not in cols:
+            conn.execute("ALTER TABLE receipts ADD COLUMN predecessor_env TEXT")
+        # 内容身份升级为四字段格式：重算历史行哈希，保证升级后幂等判定一致
+        for r in conn.execute(
+            "SELECT id, env, release_no, result, predecessor_env FROM receipts"
+        ).fetchall():
+            conn.execute(
+                "UPDATE receipts SET content_hash=? WHERE id=?",
+                (content_hash(r["env"], r["release_no"], r["result"], r["predecessor_env"]), r["id"]),
+            )
     finally:
         conn.close()
 
@@ -88,7 +114,20 @@ class ReceiptIn(BaseModel):
     env: str
     release_no: str
     result: str
-    simulate: str | None = None  # lose_response | slow
+    predecessor_env: str | None = None  # 选填：本环境成功通知的前置环境
+    simulate: str | None = None  # lose_response | slow | block_delay
+
+
+def blocked_response(detail: str, reason: str, predecessor_env: str, simulate: str | None):
+    """412 阻断答复（确定性结果，未入账）。block_delay 注入时延迟返回，演示迟到阻断。"""
+    if simulate == "block_delay":
+        time.sleep(BLOCK_DELAY_SECONDS)
+    return JSONResponse(status_code=412, content={
+        "detail": detail,
+        "blocked": True,
+        "reason": reason,
+        "predecessor_env": predecessor_env,
+    })
 
 
 @app.get("/api/health")
@@ -99,14 +138,20 @@ def health():
 @app.post("/api/receipts")
 def create_receipt(body: ReceiptIn):
     env, release_no, result = body.env.strip(), body.release_no.strip(), body.result.strip()
+    predecessor_env = (body.predecessor_env or "").strip() or None
     if not env or not release_no or not result:
         return JSONResponse(status_code=400, content={"detail": "env / release_no / result 均不能为空"})
     if len(env) > 64 or len(release_no) > 64 or len(result) > 64:
         return JSONResponse(status_code=400, content={"detail": "字段长度不能超过 64 字符"})
+    if predecessor_env is not None:
+        if len(predecessor_env) > 64:
+            return JSONResponse(status_code=400, content={"detail": "字段长度不能超过 64 字符"})
+        if predecessor_env == env:
+            return JSONResponse(status_code=400, content={"detail": "前置环境不能指向本环境"})
     if body.simulate is not None and body.simulate not in VALID_SIMULATE:
         return JSONResponse(status_code=400, content={"detail": f"simulate 仅支持：{sorted(VALID_SIMULATE)}"})
 
-    ch = content_hash(env, release_no, result)
+    ch = content_hash(env, release_no, result, predecessor_env)
     conn = connect()
     try:
         conn.execute("BEGIN IMMEDIATE")
@@ -122,12 +167,32 @@ def create_receipt(body: ReceiptIn):
                     out["deduplicated"] = True
                     return JSONResponse(status_code=200, content=out)
                 return JSONResponse(status_code=409, content={
-                    "detail": "相同环境与发布号已存在不同内容",
+                    "detail": "相同环境与发布号已存在不同内容（含前置环境）",
                     "existing": row_to_dict(row),
                 })
+            # —— 前置环境门控：仅“成功”通知需要前置环境已成功 ——
+            # 判定与入账在同一写事务内，以已提交顺序为准，不产生越序成功回执。
+            if result == "success" and predecessor_env is not None:
+                pred = conn.execute(
+                    "SELECT * FROM receipts WHERE env=? AND release_no=?",
+                    (predecessor_env, release_no),
+                ).fetchone()
+                if pred is None:
+                    conn.execute("COMMIT")  # 未写入任何内容
+                    return blocked_response(
+                        f"前置环境 {predecessor_env} 的成功回执尚未入账，本环境成功通知被阻断；待前置入账后可重试",
+                        "predecessor_missing", predecessor_env, body.simulate,
+                    )
+                if pred["result"] != "success":
+                    conn.execute("COMMIT")
+                    return blocked_response(
+                        f"前置环境 {predecessor_env} 的部署结果为 {pred['result']}（非成功），本环境成功通知不能放行",
+                        "predecessor_failed", predecessor_env, body.simulate,
+                    )
             cur = conn.execute(
-                "INSERT INTO receipts (env, release_no, result, content_hash, received_at) VALUES (?,?,?,?,?)",
-                (env, release_no, result, ch, now_iso()),
+                """INSERT INTO receipts (env, release_no, result, predecessor_env, content_hash, received_at)
+                   VALUES (?,?,?,?,?,?)""",
+                (env, release_no, result, predecessor_env, ch, now_iso()),
             )
             rid = cur.lastrowid
             conn.execute("COMMIT")

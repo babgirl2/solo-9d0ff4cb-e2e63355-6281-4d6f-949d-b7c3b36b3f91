@@ -13,6 +13,12 @@
   S9  接收端不可用 → 待核且不虚报成功（--lifecycle）
   S10 发送端重启（接收端停机中）→ 待核持久 → 恢复后凭回执补核（--lifecycle）
   S11 发送端重启（接收端正常）→ 启动自动核对凭回执结案（--lifecycle）
+  S12 前置未入账 → 阻断（可重试）；前置补齐后重试 → 放行确认，入账顺序正确
+  S13 前置失败/回滚 → 成功通知阻断且重试仍不放行
+  S14 失败/回滚通知不受前置门控，照常入账
+  S15 前置校验：自指 400；同键更换/去掉前置 409；同前置幂等；无前置照常投递
+  S16 前置与本次入账并发 → 以接收端提交顺序为准，不产生越序成功回执
+  S17 迟到的阻断答复（block_delay 注入）不能撤销已确认的回执
 
 用法：
   python3 tests/selftest.py [--lifecycle]
@@ -35,6 +41,8 @@ RECEIVER = os.environ.get("RECEIVER_URL", "http://127.0.0.1:8001").rstrip("/")
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RUN = str(int(time.time()))
 ENV = "itest"
+STG = "itest-stg"  # 前置环境
+PRD = "itest-prd"  # 本环境
 
 PASSED, FAILED = [], []
 
@@ -64,9 +72,11 @@ def req(method, url, body=None, timeout=20):
         return 0, {"error": str(e)}
 
 
-def sender_create(env, rel, result):
-    return req("POST", SENDER + "/api/notifications",
-               {"env": env, "release_no": rel, "result": result})
+def sender_create(env, rel, result, predecessor=None):
+    body = {"env": env, "release_no": rel, "result": result}
+    if predecessor is not None:
+        body["predecessor_env"] = predecessor
+    return req("POST", SENDER + "/api/notifications", body)
 
 
 def sender_send(nid, simulate=None):
@@ -80,14 +90,14 @@ def sender_reconcile(nid):
     return req("POST", f"{SENDER}/api/notifications/{nid}/reconcile")
 
 
-def sender_rows(rel):
+def sender_rows(rel, env=ENV):
     _, d = req("GET", SENDER + "/api/notifications")
-    return [x for x in d.get("items", []) if x["env"] == ENV and x["release_no"] == rel]
+    return [x for x in d.get("items", []) if x["env"] == env and x["release_no"] == rel]
 
 
-def receiver_rows(rel):
+def receiver_rows(rel, env=ENV):
     _, d = req("GET", RECEIVER + "/api/receipts")
-    return [x for x in d.get("items", []) if x["env"] == ENV and x["release_no"] == rel]
+    return [x for x in d.get("items", []) if x["env"] == env and x["release_no"] == rel]
 
 
 def hook(env_var, default_cmd):
@@ -295,6 +305,150 @@ def s11_auto_reconcile_after_restart():
     check("S11 接收端仍仅一条", len(receiver_rows(k)) == 1)
 
 
+def s12_predecessor_gating():
+    k = key("k12")
+    code, n = sender_create(PRD, k, "success", predecessor=STG)
+    check("S12 带前置的通知登记成功", code == 201 and n.get("predecessor_env") == STG, f"code={code} {n}")
+    nid = n["id"]
+    code, n2 = sender_send(nid)
+    check("S12 前置未入账 → 阻断且说明原因",
+          n2.get("status") == "BLOCKED" and "前置" in (n2.get("last_error") or ""), f"{n2}")
+    check("S12 阻断时接收端未入账本环境记录", len(receiver_rows(k, PRD)) == 0, f"{receiver_rows(k, PRD)}")
+    code, n2b = sender_send(nid)
+    check("S12 前置仍未入账时重试仍阻断（可重试）", n2b.get("status") == "BLOCKED", f"{n2b}")
+    # 补齐前置环境（staging 成功，无前置）
+    code, ns = sender_create(STG, k, "success")
+    code, ns2 = sender_send(ns["id"])
+    check("S12 前置环境通知已确认", ns2.get("status") == "ACKED", f"{ns2}")
+    # 重试本环境 → 放行
+    code, n3 = sender_send(nid)
+    check("S12 前置入账后重试放行并确认", n3.get("status") == "ACKED" and bool(n3.get("receipt_id")), f"{n3}")
+    stg_rows, prd_rows = receiver_rows(k, STG), receiver_rows(k, PRD)
+    check("S12 接收端两环境各一条且前置入账在前",
+          len(stg_rows) == 1 and len(prd_rows) == 1 and stg_rows[0]["id"] < prd_rows[0]["id"],
+          f"stg={stg_rows} prd={prd_rows}")
+
+
+def s13_predecessor_failed():
+    k = key("k13")
+    code, ns = sender_create(STG, k, "failed")
+    code, ns2 = sender_send(ns["id"])
+    check("S13 前置环境失败通知照常入账确认", ns2.get("status") == "ACKED", f"{ns2}")
+    code, n = sender_create(PRD, k, "success", predecessor=STG)
+    nid = n["id"]
+    code, n2 = sender_send(nid)
+    check("S13 前置失败 → 成功通知阻断不放行",
+          n2.get("status") == "BLOCKED" and "failed" in (n2.get("last_error") or ""), f"{n2}")
+    code, n3 = sender_send(nid)
+    check("S13 前置失败为终态，重试仍阻断", n3.get("status") == "BLOCKED", f"{n3}")
+    check("S13 接收端始终无本环境记录", len(receiver_rows(k, PRD)) == 0, f"{receiver_rows(k, PRD)}")
+
+
+def s14_failure_bypasses_gate():
+    k = key("k14")
+    code, n = sender_create(PRD, k, "failed", predecessor=STG)  # 前置不存在也不受影响
+    code, n2 = sender_send(n["id"])
+    check("S14 失败通知不受前置门控，照常入账",
+          n2.get("status") == "ACKED" and len(receiver_rows(k, PRD)) == 1, f"{n2}")
+    k2 = key("k14b")
+    code, n = sender_create(PRD, k2, "rolled_back", predecessor=STG)
+    code, n2 = sender_send(n["id"])
+    check("S14 回滚通知不受前置门控，照常入账",
+          n2.get("status") == "ACKED" and len(receiver_rows(k2, PRD)) == 1, f"{n2}")
+
+
+def s15_predecessor_validation():
+    k = key("k15")
+    code, n = sender_create(PRD, k, "success", predecessor=PRD)
+    check("S15 前置指向本环境 → 400", code == 400, f"code={code} {n}")
+    code, n = req("POST", RECEIVER + "/api/receipts",
+                  {"env": PRD, "release_no": k, "result": "success", "predecessor_env": PRD})
+    check("S15 接收端直连同样拒绝自指前置", code == 400, f"code={code} {n}")
+    k2 = key("k15b")
+    code, n1 = sender_create(PRD, k2, "success", predecessor=STG)
+    check("S15 带前置登记成功", code == 201 and n1.get("predecessor_env") == STG, f"code={code} {n1}")
+    code, _ = sender_create(PRD, k2, "success", predecessor="other-env")
+    check("S15 同键更换前置环境 → 409 冲突", code == 409, f"code={code}")
+    code, _ = sender_create(PRD, k2, "success")  # 有前置 vs 无前置也属内容不同
+    check("S15 同键去掉前置 → 409 冲突", code == 409, f"code={code}")
+    code, nd = sender_create(PRD, k2, "success", predecessor=STG)
+    check("S15 同键同前置幂等去重", code == 200 and nd.get("deduplicated") is True, f"code={code}")
+    k3 = key("k15c")
+    code, n3 = sender_create(PRD, k3, "success")  # 无前置的旧式通知
+    code, n3b = sender_send(n3["id"])
+    rows = receiver_rows(k3, PRD)
+    check("S15 无前置旧通知照常投递",
+          n3b.get("status") == "ACKED" and len(rows) == 1 and rows[0].get("predecessor_env") is None,
+          f"{n3b} {rows}")
+
+
+def s16_concurrent_ordering():
+    """前置与本次入账并发：接收端按已提交顺序判定，绝不产生越序成功回执。"""
+    ok_all, details = True, []
+    for i in range(8):
+        k = key(f"k16-{i}")
+        barrier = threading.Barrier(2)
+        res = {}
+
+        def w_stg():
+            barrier.wait()
+            res["stg"] = req("POST", RECEIVER + "/api/receipts",
+                             {"env": STG, "release_no": k, "result": "success"})
+
+        def w_prd():
+            barrier.wait()
+            res["prd"] = req("POST", RECEIVER + "/api/receipts",
+                             {"env": PRD, "release_no": k, "result": "success",
+                              "predecessor_env": STG})
+
+        threads = [threading.Thread(target=w_stg), threading.Thread(target=w_prd)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        stg_rows, prd_rows = receiver_rows(k, STG), receiver_rows(k, PRD)
+        stg_ok = res["stg"][0] == 201 and len(stg_rows) == 1
+        if prd_rows:
+            # 放行 ⟹ 前置必须已入账且提交顺序在前（回执 id 更小）
+            ok = stg_ok and res["prd"][0] == 201 and stg_rows[0]["id"] < prd_rows[0]["id"]
+        else:
+            # 未放行 ⟹ 必须是 412 阻断答复
+            ok = stg_ok and res["prd"][0] == 412
+        if not ok:
+            ok_all = False
+            details.append(f"round{i}: res={res} stg={stg_rows} prd={prd_rows}")
+    check("S16 并发入账以提交顺序为准、不产生越序成功回执", ok_all, "; ".join(details))
+
+
+def s17_late_block_reply():
+    """迟到的阻断答复不能撤销已确认的回执（block_delay：阻断答复延迟 1.5s 返回）。"""
+    k = key("k17")
+    code, n = sender_create(PRD, k, "success", predecessor=STG)
+    nid = n["id"]
+    out = {}
+
+    def worker():
+        # 前置未入账时发送：接收端判定阻断，但答复延迟 1.5s 才回到发送端
+        out["a"] = sender_send(nid, simulate="block_delay")
+
+    t = threading.Thread(target=worker)
+    t.start()
+    time.sleep(0.4)  # 确保阻断判定已发生、答复仍在途中
+    code, _ = req("POST", RECEIVER + "/api/receipts",
+                  {"env": STG, "release_no": k, "result": "success"})
+    check("S17 前置环境回执入账成功", code == 201, f"code={code}")
+    code, nb = sender_send(nid)
+    check("S17 前置补齐后重试已确认", nb.get("status") == "ACKED", f"{nb}")
+    t.join()  # 此刻迟到的 412 阻断答复已被发送端处理
+    final = sender_rows(k, PRD)
+    check("S17 迟到阻断答复不撤销已确认",
+          bool(final) and final[0]["status"] == "ACKED", f"{final}")
+    check("S17 阻断答复方拿到的也是已确认",
+          out.get("a", (None, {}))[1].get("status") == "ACKED", f"{out.get('a')}")
+    check("S17 接收端两环境各仅一条",
+          len(receiver_rows(k, STG)) == 1 and len(receiver_rows(k, PRD)) == 1)
+
+
 def main():
     lifecycle = "--lifecycle" in sys.argv or os.environ.get("RN_LIFECYCLE") == "1"
     print(f"发送端 {SENDER}  接收端 {RECEIVER}  lifecycle={lifecycle}", flush=True)
@@ -310,6 +464,12 @@ def main():
     s6_slow_response()
     s7_concurrent_same()
     s8_concurrent_diff()
+    s12_predecessor_gating()
+    s13_predecessor_failed()
+    s14_failure_bypasses_gate()
+    s15_predecessor_validation()
+    s16_concurrent_ordering()
+    s17_late_block_reply()
     if lifecycle:
         nid_k9 = s9_receiver_down()
         s10_sender_restart_while_down(nid_k9)

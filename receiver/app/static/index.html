@@ -21,16 +21,19 @@
 <body>
 <header>
   <h1>审计接收端 · 回执台账</h1>
-  <p>相同「环境+发布号」的同内容重试只记一次；内容不同返回 409 冲突。本页每 3 秒自动刷新。</p>
+  <p>相同「环境+发布号」的同内容重试只记一次；内容不同（含前置环境）返回 409 冲突。
+     成功通知声明前置环境时，仅当前置的成功回执已入账才放行，否则 412 阻断（前置失败则不放行）；
+     失败/回滚与无前置通知照常入账。本页每 3 秒自动刷新。</p>
 </header>
 <main>
   <section class="card">
     <p class="muted">
-      接口：<code>POST /api/receipts</code>（body 可带 <code>"simulate":"lose_response"</code> 模拟入库后丢响应，
-      或 <code>"slow"</code> 模拟慢回执）· <code>GET /api/receipts?env=...&amp;release_no=...</code> 查询回执
+      接口：<code>POST /api/receipts</code>（body 可带 <code>"predecessor_env"</code> 声明前置环境；
+      <code>"simulate":"lose_response"</code> 模拟入库后丢响应，<code>"slow"</code> 慢回执，
+      <code>"block_delay"</code> 延迟的阻断答复）· <code>GET /api/receipts?env=...&amp;release_no=...</code> 查询回执
     </p>
     <table>
-      <thead><tr><th>ID</th><th>环境</th><th>发布号</th><th>结果</th><th>入账时间 (UTC)</th></tr></thead>
+      <thead><tr><th>ID</th><th>环境</th><th>发布号</th><th>结果</th><th>前置环境</th><th>入账时间 (UTC)</th></tr></thead>
       <tbody id="rows"></tbody>
     </table>
   </section>
@@ -45,7 +48,8 @@ async function load() {
   for (const n of (data.items || [])) {
     const tr = document.createElement("tr");
     tr.innerHTML = "<td>" + n.id + "</td><td>" + esc(n.env) + "</td><td>" + esc(n.release_no) +
-      "</td><td>" + esc(n.result) + "</td><td class='muted'>" + esc(n.received_at) + "</td>";
+      "</td><td>" + esc(n.result) + "</td><td>" + (n.predecessor_env ? esc(n.predecessor_env) : "—") +
+      "</td><td class='muted'>" + esc(n.received_at) + "</td>";
     tbody.appendChild(tr);
   }
 }

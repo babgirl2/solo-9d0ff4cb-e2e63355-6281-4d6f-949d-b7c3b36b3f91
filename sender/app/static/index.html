@@ -25,6 +25,7 @@
   #msg { margin-top: 10px; font-size: 13px; padding: 8px 10px; border-radius: 6px; display: none; }
   #msg.ok { display: block; background: #e3f2e9; color: #1c7c43; }
   #msg.err { display: block; background: #fdecea; color: #c0392b; }
+  #msg.warn { display: block; background: #fff3cd; color: #8a6d1a; }
   table { width: 100%; border-collapse: collapse; font-size: 13px; }
   th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid #eef1f4; vertical-align: top; }
   th { color: #7b8794; font-weight: 600; white-space: nowrap; }
@@ -33,15 +34,17 @@
   .b-UNCERTAIN { background: #fff3cd; color: #8a6d1a; }
   .b-ACKED { background: #d9f2e3; color: #1c7c43; }
   .b-CONFLICT { background: #fdecea; color: #c0392b; }
+  .b-BLOCKED { background: #ffe4d6; color: #b3541e; }
   .muted { color: #9aa5b1; font-size: 12px; }
   .toolbar { display: flex; gap: 8px; align-items: center; margin-bottom: 10px; }
-  .err-text { color: #c0392b; font-size: 12px; max-width: 220px; word-break: break-all; }
+  .err-text { color: #c0392b; font-size: 12px; max-width: 240px; word-break: break-all; }
 </style>
 </head>
 <body>
 <header>
   <h1>发布值班台 · 部署完成通知（发送端）</h1>
   <p>仅凭接收端回执确认送达；丢回执 / 接收端不可达 / 本端重启后保持「待核」，可核对补账，绝不虚报成功。
+     成功通知可声明「前置环境」：前置的成功回执未入账时接收端将阻断（可重试），前置失败则不放行；失败/回滚通知照常入账。
      接收端台账：<a href="http://localhost:8001" target="_blank">http://localhost:8001</a></p>
 </header>
 <main>
@@ -58,6 +61,7 @@
             <option value="rolled_back">已回滚</option>
           </select>
         </label>
+        <label>前置环境（选填）<input type="text" id="predecessor_env" placeholder="如 staging，留空表示无前置" maxlength="64"></label>
       </div>
       <label style="display:flex;align-items:center;gap:6px">
         <input type="checkbox" id="sim"> 模拟接收端故障：入库后丢失响应（演示「待核 → 核对」流程）
@@ -75,14 +79,14 @@
     </div>
     <table>
       <thead>
-        <tr><th>ID</th><th>环境</th><th>发布号</th><th>结果</th><th>状态</th><th>尝试</th><th>回执</th><th>最近错误</th><th>更新时间 (UTC)</th><th>操作</th></tr>
+        <tr><th>ID</th><th>环境</th><th>发布号</th><th>结果</th><th>前置环境</th><th>状态</th><th>尝试</th><th>回执</th><th>最近错误 / 阻断原因</th><th>更新时间 (UTC)</th><th>操作</th></tr>
       </thead>
       <tbody id="rows"></tbody>
     </table>
   </section>
 </main>
 <script>
-const STATUS_LABEL = { PENDING: "待发送", UNCERTAIN: "待核", ACKED: "已确认", CONFLICT: "冲突" };
+const STATUS_LABEL = { PENDING: "待发送", UNCERTAIN: "待核", ACKED: "已确认", CONFLICT: "冲突", BLOCKED: "阻断" };
 
 async function api(path, opts) {
   const r = await fetch(path, opts);
@@ -91,18 +95,19 @@ async function api(path, opts) {
   return { status: r.status, data };
 }
 
-function showMsg(text, ok) {
+function showMsg(text, kind) {
   const el = document.getElementById("msg");
   el.textContent = text;
-  el.className = ok ? "ok" : "err";
+  el.className = kind; // ok | err | warn
 }
 
 function report(d) {
-  if (!d || !d.status) { showMsg("操作失败", false); return; }
-  if (d.status === "ACKED") showMsg("已确认送达（回执 #" + (d.receipt_id ?? "?") + "）", true);
-  else if (d.status === "CONFLICT") showMsg("冲突：" + (d.last_error || "内容不一致"), false);
-  else if (d.status === "UNCERTAIN") showMsg("未拿到回执，状态=待核：" + (d.last_error || ""), false);
-  else showMsg((d.note ? d.note + "；" : "") + "当前状态：" + (STATUS_LABEL[d.status] || d.status), true);
+  if (!d || !d.status) { showMsg("操作失败", "err"); return; }
+  if (d.status === "ACKED") showMsg("已确认送达（回执 #" + (d.receipt_id ?? "?") + "）", "ok");
+  else if (d.status === "CONFLICT") showMsg("冲突：" + (d.last_error || "内容不一致"), "err");
+  else if (d.status === "BLOCKED") showMsg("已阻断：" + (d.last_error || "前置环境未满足") + "（前置补齐后可点「发送/重试」）", "warn");
+  else if (d.status === "UNCERTAIN") showMsg("未拿到回执，状态=待核：" + (d.last_error || ""), "err");
+  else showMsg((d.note ? d.note + "；" : "") + "当前状态：" + (STATUS_LABEL[d.status] || d.status), "ok");
 }
 
 async function load() {
@@ -114,7 +119,7 @@ async function load() {
     const receipt = n.receipt_id ? "#" + n.receipt_id : "—";
     tr.innerHTML =
       "<td>" + n.id + "</td><td>" + esc(n.env) + "</td><td>" + esc(n.release_no) + "</td>" +
-      "<td>" + esc(n.result) + "</td>" +
+      "<td>" + esc(n.result) + "</td><td>" + (n.predecessor_env ? esc(n.predecessor_env) : "—") + "</td>" +
       '<td><span class="badge b-' + n.status + '">' + (STATUS_LABEL[n.status] || n.status) + "</span></td>" +
       "<td>" + n.attempt_count + "</td><td>" + receipt + "</td>" +
       '<td class="err-text">' + esc(n.last_error || "") + "</td>" +
@@ -139,12 +144,13 @@ document.getElementById("form").onsubmit = async (e) => {
     env: document.getElementById("env").value,
     release_no: document.getElementById("release_no").value,
     result: document.getElementById("result").value,
+    predecessor_env: document.getElementById("predecessor_env").value.trim() || null,
   };
   const c = await api("/api/notifications", {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
   });
-  if (c.status === 409) { showMsg("冲突：" + (c.data.detail || "已存在不同内容"), false); load(); return; }
-  if (c.status >= 400) { showMsg("登记失败：" + (c.data.detail || c.status), false); return; }
+  if (c.status === 409) { showMsg("冲突：" + (c.data.detail || "已存在不同内容"), "err"); load(); return; }
+  if (c.status >= 400) { showMsg("登记失败：" + (c.data.detail || c.status), "err"); return; }
   const sim = document.getElementById("sim").checked ? "?simulate=lose_response" : "";
   const s = await api(`/api/notifications/${c.data.id}/send${sim}`, { method: "POST" });
   report(s.data);
